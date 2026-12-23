@@ -1,0 +1,11 @@
+{
+  "sdxl-turbo": ["amd/sdxl-turbo_m1.0_npu", "ba3f9c5b28c3456887941463c704b449be2b623c", "sdxl-turbo", 512, 4, 0.0],
+  "sdxl-base": ["amd/sdxl-base_m1.0_npu", "92538b8e6eccdb3bc186cae2f490651c5b9eacdf", "sdxl", 1024, 20, 5.0],
+  "ssd-1b": ["amd/SSD-1B_m1.0_npu", "04673b98c8f7afc22c82b16aa692fdcae6d19ebf", "ssd-1b", 1024, 20, 5.0],
+  "dreamshaper-xl-lightning": ["amd/dreamshaper-xl-lightning_m1.0_npu", "b8781f18ec6b0fc607ed1b0c82e4f18be7a75126", "dreamshaper-xl-lightning", 1024, 4, 1.0],
+  "segmind-vega": ["amd/segmind-vega_m1.0_npu", "740b411b3280268b676742228333e07046e839f9", "sdxl", 1024, 8, 7.5],
+  "sd15": ["amd/stable-diffusion-1.5_m1.0_npu", "2ea049071f552d8a1eea4e764d34bc5ea3b4e89c", "sd15", 512, 20, 7.5],
+  "flux2-klein-4b": ["amd/FLUX.2-klein-4B_m1.0_npu", "944545b1f354c96e317dc152279d8c3ff135c066", "flux2-klein", 1024, 4, 0.0],
+  "playground-v25": ["amd/playground-v2.5-1024px-aesthetic_m1.0_npu", "4068357e7346b336c2f72d313661979ede637dde", "playground-v25", 1024, 20, 3.0],
+  "flux1-schnell": ["amd/FLUX.1-schnell_m1.0_npu", "308402240291f440ac555e13a47271aa7ffa5056", "flux1-schnell", 1024, 4, 0.0]
+}

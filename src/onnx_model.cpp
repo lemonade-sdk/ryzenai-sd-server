@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <dml_provider_factory.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -20,6 +21,50 @@ namespace fs = std::filesystem;
 namespace sd_npu {
 
 namespace {
+
+#ifdef _WIN32
+// Match GenAI-SD's estimate of the Windows graphics memory budget. This is
+// based on total physical memory, not free RAM at the time the model loads.
+bool use_shared_constants(double threshold_gib) {
+    if (threshold_gib <= 0.0) return false;
+
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) {
+        std::cerr << "  Warning: cannot determine physical memory; keeping default DD buffers\n";
+        return false;
+    }
+    DWORD percent = 0;
+    DWORD size = sizeof(percent);
+    const auto status = RegGetValueW(
+        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager",
+        L"SystemPartitionCommitLimitPercentage", RRF_RT_REG_DWORD, nullptr, &percent, &size);
+    if (status != ERROR_SUCCESS || percent > 100) percent = 50;
+
+    constexpr double bytes_per_gib = 1024.0 * 1024 * 1024;
+    const double shared_gib = (memory.ullTotalPhys / bytes_per_gib) * percent / 100.0;
+    std::cout << "  Estimated shared memory: " << shared_gib
+              << " GiB, threshold: " << threshold_gib << " GiB\n";
+    return shared_gib < threshold_gib;
+}
+
+void check_t5_assignment(const Ort::Session& session) {
+    // CPU auxiliary ops are fine; the quantized projections must use DirectML.
+    size_t projections = 0;
+    for (const auto& graph : session.GetEpGraphAssignmentInfo()) {
+        for (const auto& node : graph.GetNodes()) {
+            if (node.GetOperatorType() != "MatMulNBits") continue;
+            if (graph.GetEpName() != "DmlExecutionProvider")
+                throw std::runtime_error("INT4 T5 MatMulNBits assigned to " + graph.GetEpName());
+            ++projections;
+        }
+    }
+    if (!projections)
+        throw std::runtime_error("No INT4 T5 MatMulNBits assigned to DirectML");
+    std::cout << "INT4 T5 DmlExecutionProvider MatMulNBits=" << projections
+              << " (auxiliary CPU nodes allowed)" << std::endl;
+}
+#endif
 
 // The vendor RyzenAI NPU execution provider occasionally returns all-NaN
 // tensors or a hard AIE command timeout on an otherwise-valid inference call
@@ -72,7 +117,9 @@ bool is_transient_npu_error(const Ort::Exception& e) {
 
 OnnxModel::OnnxModel(const std::string& model_path,
                      Ort::SessionOptions& /*base_options*/,
-                     Ort::Env& env)
+                     Ort::Env& env,
+                     [[maybe_unused]] bool is_t5,
+                     [[maybe_unused]] double low_memory_threshold_gib)
     : model_path_(model_path) {
 
     std::cout << "Loading ONNX model: " << model_path << std::endl;
@@ -100,7 +147,7 @@ OnnxModel::OnnxModel(const std::string& model_path,
         std::string dd_posix = actual_cache.string();
         std::replace(dd_posix.begin(), dd_posix.end(), '\\', '/');
 
-        // RyzenAI 1.8 DynamicDispatch / NPU models require the RyzenAI plugin
+        // RyzenAI DynamicDispatch / NPU models require the RyzenAI plugin
         // execution provider ("RyzenAILightExecutionProvider") to be registered on
         // the OrtEnv and appended to the session — this mirrors the working GenAI-SD
         // python reference (config_session_options in src/utils/common.py).
@@ -114,8 +161,17 @@ OnnxModel::OnnxModel(const std::string& model_path,
         if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0)
             ops_path = fs::path(exe_buf).parent_path() / k_ops_dll;
         if (!fs::exists(ops_path))
-            ops_path = L"C:/Program Files/RyzenAI/1.8.0/deployment/onnxruntime_providers_ryzenai.dll";
+            ops_path = L"C:/Program Files/RyzenAI/1.9.0/deployment/onnxruntime_providers_ryzenai.dll";
         if (fs::exists(ops_path)) {
+            // The custom op needs the DD model directory (not its cache/)
+            // as the constant key exactly when sharing is enabled.
+            std::string const_key;
+            if (use_shared_constants(low_memory_threshold_gib)) {
+                model_options.AddConfigEntry("fusion_opt_enable_shared_const_buffers", "1");
+                const_key = model_dir.generic_string();
+                std::cout << "  fusion_opt_enable_shared_const_buffers=1"
+                          << " onnx_custom_ops_const_key=" << const_key << std::endl;
+            }
             std::wstring ops_dir = ops_path.parent_path().wstring();
             AddDllDirectory(ops_dir.c_str());
 
@@ -159,7 +215,7 @@ OnnxModel::OnnxModel(const std::string& model_path,
                 if (!ryzen_devices.empty()) {
                     std::unordered_map<std::string, std::string> ep_options = {
                         {"dd_cache", dd_posix},
-                        {"onnx_custom_ops_const_key", ""},
+                        {"onnx_custom_ops_const_key", const_key},
                         {"compile_fusion_rt", "0"},
                     };
                     if (has_external_data) {
@@ -191,8 +247,19 @@ OnnxModel::OnnxModel(const std::string& model_path,
     // Create session
     auto start_session = std::chrono::high_resolution_clock::now();
 #ifdef _WIN32
+    const bool use_dml = is_t5 && !has_cache && model_dir.filename() == "text_encoder_3_int4"
+                         && fs::path(model_path).filename() == "model.onnx";
+    if (use_dml) {
+        const void* api = nullptr;
+        Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi("DML", ORT_API_VERSION, &api));
+        model_options.DisableMemPattern().SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        model_options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+        Ort::ThrowOnError(static_cast<const OrtDmlApi*>(api)->SessionOptionsAppendExecutionProvider_DML(
+            model_options, 0));
+    }
     std::wstring wpath(model_path.begin(), model_path.end());
     session_ = std::make_unique<Ort::Session>(env, wpath.c_str(), model_options);
+    if (use_dml) check_t5_assignment(*session_);
 #else
     session_ = std::make_unique<Ort::Session>(env, model_path.c_str(), model_options);
 #endif

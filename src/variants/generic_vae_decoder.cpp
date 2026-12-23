@@ -14,12 +14,19 @@ GenericVaeDecoder::GenericVaeDecoder(
     float scaling_factor,
     float shift_factor,
     int channels,
-    std::string label)
+    std::string label,
+    std::vector<float> means,
+    std::vector<float> stddevs)
     : components_(components),
       scaling_factor_(scaling_factor),
       shift_factor_(shift_factor),
       channels_(channels),
-      label_(std::move(label)) {}
+      label_(std::move(label)),
+      means_(std::move(means)), stddevs_(std::move(stddevs)) {
+    if (means_.size() != stddevs_.size() ||
+        (!means_.empty() && means_.size() != static_cast<size_t>(channels_)))
+        throw std::invalid_argument("VAE normalization channel count mismatch");
+}
 
 std::vector<uint8_t> GenericVaeDecoder::decode(
     const std::vector<float>& latents,
@@ -38,10 +45,20 @@ std::vector<uint8_t> GenericVaeDecoder::decode(
     int latent_w = width  / 8;
     size_t latent_size = static_cast<size_t>(channels_) * latent_h * latent_w;
 
-    // Apply: scaled = latents / scaling_factor + shift_factor
+    if (latents.size() != latent_size) throw std::invalid_argument("VAE input size mismatch");
     std::vector<float> scaled_latents(latent_size);
-    for (size_t i = 0; i < latent_size; i++) {
-        scaled_latents[i] = (latents[i] / scaling_factor_) + shift_factor_;
+    if (means_.empty()) {
+        for (size_t i = 0; i < latent_size; i++)
+            scaled_latents[i] = (latents[i] / scaling_factor_) + shift_factor_;
+    } else {
+        const size_t plane = latent_h * latent_w;
+        std::cout << "  VAE channel normalization scale=" << scaling_factor_ << " (mean,std):";
+        for (size_t c = 0; c < means_.size(); ++c) {
+            std::cout << " (" << means_[c] << "," << stddevs_[c] << ")";
+            for (size_t i = c * plane; i < (c + 1) * plane; ++i)
+                scaled_latents[i] = latents[i] * stddevs_[c] / scaling_factor_ + means_[c];
+        }
+        std::cout << std::endl;
     }
 
     std::cout << "  VAE pre-scaling: scaling_factor=" << scaling_factor_

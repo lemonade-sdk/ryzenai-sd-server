@@ -387,8 +387,15 @@ void SDPipeline::load_onnx_models() {
 
     for (const auto& entry : load_order) {
         std::cout << "  Loading " << entry.key << " from " << entry.path << std::endl;
+        const bool is_t5 =
+            (config_.variant == ModelVariant::FLUX1_SCHNELL && entry.type == ComponentType::TEXT_ENCODER_2) ||
+            (is_sd3_family(config_.variant) && entry.type == ComponentType::TEXT_ENCODER_3);
+        // Match GenAI-SD's FluxPipelineTrigger: only the Schnell transformer
+        // opts in, not the VAE or FLUX.2's similarly named DD graph.
+        const bool schnell_transformer = config_.variant == ModelVariant::FLUX1_SCHNELL &&
+                                         entry.type == ComponentType::TRANSFORMER;
         components_[entry.type] = std::make_unique<OnnxModel>(
-            entry.path, session_options_, env_);
+            entry.path, session_options_, env_, is_t5, schnell_transformer ? 25.0 : 0.0);
     }
     // ControlNet (optional)
     if (!config_.controlnet_type.empty() &&
@@ -446,7 +453,11 @@ void SDPipeline::load_scheduler_config() {
         std::cout << "  Scheduler class: " << cls << std::endl;
 
         SchedulerType det;
-        if (cls.find("PNDM") != std::string::npos) {
+        if (config_.variant == ModelVariant::PLAYGROUND_V25) {
+            if (cls != "EDMDPMSolverMultistepScheduler")
+                throw std::runtime_error("Expected Playground EDMDPMSolverMultistepScheduler");
+            det = SchedulerType::EDM_DPM_SOLVER_PP;
+        } else if (cls.find("PNDM") != std::string::npos) {
             det = SchedulerType::PNDM;
             if (config_.variant == ModelVariant::SD15) {
                 det = SchedulerType::EULER_DISCRETE;

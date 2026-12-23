@@ -46,13 +46,26 @@ protected:
     std::vector<float> sigmas_;
 };
 
+// Playground v2.5: EDM epsilon preconditioning and DPM++ 2M (midpoint).
+class EdmDpmSolverScheduler final : public Scheduler {
+public:
+    void set_timesteps(int steps) override;
+    void scale_initial_latents(std::vector<float>& latents) const override;
+    void scale_model_input(std::vector<float>& latents, int step) const override;
+    void step(const std::vector<float>& noise_pred, int step, std::vector<float>& latents) override;
+
+private:
+    std::vector<float> previous_x0_;
+};
+
 // ============================================================================
 // FlowMatchEulerDiscreteScheduler (SD3 / SD3.5)
 // ============================================================================
 
 class FlowMatchEulerScheduler : public Scheduler {
 public:
-    explicit FlowMatchEulerScheduler(float shift = 3.0f, int num_train_timesteps = 1000);
+    explicit FlowMatchEulerScheduler(float shift = 3.0f, int num_train_timesteps = 1000,
+                                     bool use_training_endpoints = false);
 
     void set_timesteps(int num_inference_steps) override;
     void scale_initial_latents(std::vector<float>& latents) const override;
@@ -62,6 +75,7 @@ public:
 private:
     float shift_;
     int num_train_timesteps_;
+    bool use_training_endpoints_;
 };
 
 // ============================================================================

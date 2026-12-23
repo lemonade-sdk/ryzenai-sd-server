@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ryzenai-sd-server VERSION 1.7.1 LANGUAGES CXX)
+project(ryzenai-sd-server VERSION 1.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,10 +27,10 @@ if(NOT DEFINED ONNXRUNTIME_LIB_DIR)
         set(ONNXRUNTIME_LIB_DIR "$ENV{ONNXRUNTIME_LIB_DIR}" CACHE PATH
             "Directory containing onnxruntime.lib and runtime DLLs")
     elseif(WIN32)
-        set(ONNXRUNTIME_LIB_DIR "C:/Program Files/RyzenAI/1.8.0/onnxruntime/lib" CACHE PATH
+        set(ONNXRUNTIME_LIB_DIR "C:/Program Files/RyzenAI/1.9.0/onnxruntime/lib" CACHE PATH
             "Directory containing onnxruntime.lib and runtime DLLs")
     elseif(UNIX AND NOT APPLE)
-        set(ONNXRUNTIME_LIB_DIR "/opt/ryzenai/1.8.0/onnxruntime/lib" CACHE PATH
+        set(ONNXRUNTIME_LIB_DIR "/opt/ryzenai/1.9.0/onnxruntime/lib" CACHE PATH
             "Directory containing libonnxruntime.so")
     endif()
 endif()
@@ -152,7 +152,7 @@ if(WIN32)
         _WIN32_WINNT=0x0A00
         _CRT_SECURE_NO_WARNINGS
     )
-    target_link_libraries(ryzenai-sd-server PRIVATE winhttp ws2_32)
+    target_link_libraries(ryzenai-sd-server PRIVATE winhttp ws2_32 advapi32)
 
     # Compiler warnings
     target_compile_options(ryzenai-sd-server PRIVATE /W4 /WX-)
@@ -254,6 +254,10 @@ elseif(UNIX AND NOT APPLE)
         )
     endif()
 endif()
+
+# Standalone numeric checks, built explicitly without a model or runtime.
+add_executable(scheduler-check EXCLUDE_FROM_ALL test/scheduler_check.cpp src/scheduler.cpp)
+target_include_directories(scheduler-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/sd)
 
 # Installation rules
 install(TARGETS ryzenai-sd-server

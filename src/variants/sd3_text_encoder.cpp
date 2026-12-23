@@ -4,7 +4,6 @@
 #include "variants/sd3_text_encoder.h"
 #include <iostream>
 #include <algorithm>
-#include <fstream>
 
 namespace sd_npu {
 
@@ -55,16 +54,15 @@ SD3TextEncoder::SD3TextEncoder(
     std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
     CLIPTokenizer& tokenizer,
     CLIPTokenizer& tokenizer_2,
-    const std::string& t5_vocab_path)
+    std::unique_ptr<T5Tokenizer> tokenizer_3)
     : components_(components),
       tokenizer_(tokenizer),
-      tokenizer_2_(tokenizer_2) {
+      tokenizer_2_(tokenizer_2),
+      tokenizer_3_(std::move(tokenizer_3)) {
 
     read_transformer_dims();
-    
-    if (!t5_vocab_path.empty()) {
-        load_t5_vocab(t5_vocab_path);
-    }
+    if (total_seq_len_ <= 77 || embed_dim_ != 4096)
+        throw std::runtime_error("Invalid SD3 transformer conditioning shape");
 }
 
 void SD3TextEncoder::read_transformer_dims() {
@@ -80,150 +78,6 @@ void SD3TextEncoder::read_transformer_dims() {
             }
         }
     }
-}
-
-void SD3TextEncoder::load_t5_vocab(const std::string& path) {
-    std::ifstream f(path);
-    if (!f.is_open()) {
-        std::cout << "  WARNING: T5 tokenizer.json not found: " << path << std::endl;
-        return;
-    }
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-
-    // Locate the Unigram "vocab" array in the "model" section
-    size_t model_pos = content.find("\"Unigram\"");
-    if (model_pos == std::string::npos) model_pos = 0;
-
-    size_t vocab_pos = content.find("\"vocab\"", model_pos);
-    if (vocab_pos == std::string::npos) {
-        std::cout << "  WARNING: No vocab found in T5 tokenizer.json" << std::endl;
-        return;
-    }
-
-    size_t arr_start = content.find('[', vocab_pos + 7);
-    if (arr_start == std::string::npos) return;
-
-    t5_vocab_.clear();
-    int64_t id = 0;
-    size_t pos = arr_start + 1;
-
-    while (pos < content.size()) {
-        // Skip whitespace
-        while (pos < content.size() && std::isspace((unsigned char)content[pos])) pos++;
-        if (pos >= content.size() || content[pos] != '[') break;
-
-        // Find the piece string
-        size_t q1 = content.find('"', pos + 1);
-        if (q1 == std::string::npos) break;
-
-        // Parse JSON string (handle \n, \t, \uXXXX, etc.)
-        std::string piece;
-        size_t p = q1 + 1;
-        while (p < content.size() && content[p] != '"') {
-            if (content[p] == '\\' && p + 1 < content.size()) {
-                char esc = content[p + 1];
-                if      (esc == 'n')  { piece += '\n'; p += 2; }
-                else if (esc == 't')  { piece += '\t'; p += 2; }
-                else if (esc == '"')  { piece += '"';  p += 2; }
-                else if (esc == '\\') { piece += '\\'; p += 2; }
-                else if (esc == 'u' && p + 5 < content.size()) {
-                    std::string hex = content.substr(p + 2, 4);
-                    try {
-                        unsigned int cp = std::stoul(hex, nullptr, 16);
-                        if      (cp < 0x80)  { piece += (char)cp; }
-                        else if (cp < 0x800) { piece += (char)(0xC0|(cp>>6)); piece += (char)(0x80|(cp&0x3F)); }
-                        else                 { piece += (char)(0xE0|(cp>>12)); piece += (char)(0x80|((cp>>6)&0x3F)); piece += (char)(0x80|(cp&0x3F)); }
-                    } catch (...) {}
-                    p += 6;
-                } else { piece += content[p + 1]; p += 2; }
-            } else {
-                piece += content[p++];
-            }
-        }
-
-        t5_vocab_[piece] = id++;
-
-        // Advance past the closing ']' of this entry
-        size_t entry_end = content.find(']', p);
-        if (entry_end == std::string::npos) break;
-        pos = entry_end + 1;
-        while (pos < content.size() && (std::isspace((unsigned char)content[pos]) || content[pos] == ',')) pos++;
-    }
-
-    // Read unk_id from "model" section if present
-    size_t unk_pos = content.find("\"unk_id\"", model_pos);
-    if (unk_pos != std::string::npos) {
-        size_t colon = content.find(':', unk_pos + 8);
-        if (colon != std::string::npos) {
-            try { t5_unk_id_ = std::stoll(content.substr(colon + 1, 10)); } catch (...) {}
-        }
-    }
-
-    std::cout << "  T5 vocab: " << t5_vocab_.size() << " tokens from " << path << std::endl;
-}
-
-// Greedy longest-prefix SentencePiece tokenization using the loaded T5 vocabulary
-std::vector<int64_t> SD3TextEncoder::tokenize_t5(const std::string& text, int max_length) const {
-    static const int64_t EOS_ID = 1;
-    static const int64_t PAD_ID = 0;
-    // U+2581 LOWER ONE EIGHTH BLOCK — used as space prefix in SentencePiece
-    static const std::string SPACE_PIECE = "\xe2\x96\x81";
-
-    std::vector<int64_t> ids;
-    ids.reserve(max_length);
-
-    if (t5_vocab_.empty()) {
-        ids.resize(max_length, PAD_ID);
-        return ids;
-    }
-
-    // Split on whitespace
-    std::vector<std::string> words;
-    std::string word;
-    for (unsigned char c : text) {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            if (!word.empty()) { words.push_back(word); word.clear(); }
-        } else {
-            word += (char)c;
-        }
-    }
-    if (!word.empty()) words.push_back(word);
-
-    // Greedy longest-prefix tokenize each word (with ▁ prefix)
-    for (const auto& w : words) {
-        std::string piece_text = SPACE_PIECE + w;
-        size_t p = 0;
-        while (p < piece_text.size() && (int)ids.size() < max_length - 1) {
-            size_t best_len = 0;
-            int64_t best_id  = -1;
-            size_t max_try   = std::min(piece_text.size() - p, (size_t)32);
-
-            for (size_t len = max_try; len >= 1; len--) {
-                // Skip lengths that cut mid-UTF-8 sequence
-                if (p + len < piece_text.size()) {
-                    unsigned char nb = (unsigned char)piece_text[p + len];
-                    if ((nb & 0xC0) == 0x80) continue;
-                }
-                auto it = t5_vocab_.find(piece_text.substr(p, len));
-                if (it != t5_vocab_.end()) { best_len = len; best_id = it->second; break; }
-            }
-
-            if (best_id >= 0) {
-                ids.push_back(best_id);
-                p += best_len;
-            } else {
-                ids.push_back(t5_unk_id_);
-                // Advance one UTF-8 character
-                unsigned char byte = (unsigned char)piece_text[p++];
-                if ((byte & 0xE0) == 0xE0 && p < piece_text.size()) p++;  // 3-byte seq
-                if ((byte & 0xC0) == 0xC0 && p < piece_text.size()) p++;  // 2-byte seq
-            }
-        }
-    }
-
-    if ((int)ids.size() < max_length) ids.push_back(EOS_ID);
-    ids.resize(max_length, PAD_ID);
-    return ids;
 }
 
 void SD3TextEncoder::encode_clip_pair(
@@ -283,40 +137,6 @@ void SD3TextEncoder::encode_clip_pair(
     std::copy(p2.begin(), p2.end(), clip_pooled.begin() + d1);
 }
 
-std::vector<float> SD3TextEncoder::encode_t5(const std::string& text, int max_length) {
-    if (!components_.count(ComponentType::TEXT_ENCODER_3)) {
-        // No T5 encoder available, return zeros
-        return std::vector<float>(max_length * embed_dim_, 0.0f);
-    }
-
-    // Tokenize using the loaded SentencePiece vocabulary
-    auto token_ids = tokenize_t5(text, max_length);
-
-    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto& te3 = components_[ComponentType::TEXT_ENCODER_3];
-    std::vector<int64_t> shape = {1, (int64_t)max_length};
-    std::vector<const char*> in_names  = {"input_ids"};
-    std::vector<const char*> out_names = {"last_hidden_state"};
-
-    std::vector<Ort::Value> inputs;
-    std::vector<int32_t> ids_i32;
-    inputs.push_back(make_token_tensor(mem, token_ids, ids_i32, shape, te3.get(), 0));
-
-    auto out = te3->run(inputs, in_names, out_names);
-
-    size_t total = (size_t)max_length * embed_dim_;
-    std::vector<float> embeddings(total);
-    auto etype = out[0].GetTensorTypeAndShapeInfo().GetElementType();
-    if (etype == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-        auto* fp16 = out[0].GetTensorMutableData<Ort::Float16_t>();
-        for (size_t i = 0; i < total; i++) embeddings[i] = fp16[i].ToFloat();
-    } else {
-        auto* fp32 = out[0].GetTensorMutableData<float>();
-        std::copy(fp32, fp32 + total, embeddings.begin());
-    }
-    return embeddings;
-}
-
 TextEncoderOutput SD3TextEncoder::encode(
     const std::string& prompt,
     const std::string& neg) {
@@ -336,17 +156,10 @@ TextEncoderOutput SD3TextEncoder::encode(
     std::cout << "  CLIP-L + CLIP-G done." << std::endl;
 
     // Encode with T5
-    bool use_t5 = components_.count(ComponentType::TEXT_ENCODER_3) > 0;
-    std::cout << "  Encoding with T5: " << (use_t5 ? "yes" : "no (using zeros)") << std::endl;
-    
-    std::vector<float> pos_t5_h, neg_t5_h;
-    if (use_t5) {
-        pos_t5_h = encode_t5(prompt, t5_seq);
-        neg_t5_h = encode_t5(neg.empty() ? "" : neg, t5_seq);
-    } else {
-        pos_t5_h.resize(t5_seq * embed_dim, 0.0f);
-        neg_t5_h.resize(t5_seq * embed_dim, 0.0f);
-    }
+    if (!tokenizer_3_) throw std::runtime_error("Missing SD3 T5 tokenizer");
+    auto& model = *components_.at(ComponentType::TEXT_ENCODER_3);
+    auto pos_t5_h = run_t5_encoder(model, *tokenizer_3_, prompt, t5_seq);
+    auto neg_t5_h = run_t5_encoder(model, *tokenizer_3_, neg, t5_seq);
 
     std::cout << "  Building final embeddings..." << std::endl;
     std::cout << "  total_seq_len=" << total_seq << " embed_dim=" << embed_dim

@@ -321,7 +321,14 @@ VariantComponents VariantRegistry::create_components(
         // PNDM is the SDConfig default; if not overridden, use variant's preferred scheduler
         sched_type = desc.default_scheduler;
     }
-    result.scheduler = create_scheduler(sched_type, config.timestep_spacing);
+    const bool sd3 = is_sd3_family(desc.variant);
+    if (desc.variant == ModelVariant::FLUX1_SCHNELL || sd3) {
+        if (sched_type != SchedulerType::FLOW_MATCH_EULER)
+            throw std::runtime_error("Expected FlowMatchEulerDiscreteScheduler");
+        result.scheduler = std::make_unique<FlowMatchEulerScheduler>(sd3 ? 3.f : 1.f, 1000, sd3);
+    } else {
+        result.scheduler = create_scheduler(sched_type, config.timestep_spacing);
+    }
 
     // Denoiser
     if (desc.create_denoiser) {

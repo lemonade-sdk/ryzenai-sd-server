@@ -148,85 +148,35 @@ FluxTextEncoder::ClipOutput FluxTextEncoder::run_clip(const std::string& text) {
 }
 
 std::vector<float> FluxTextEncoder::run_t5(const std::string& text) {
-    if (!t5_tokenizer_ || !components_.count(ComponentType::TEXT_ENCODER_2)) {
-        return {};
-    }
-
-    auto* model = components_[ComponentType::TEXT_ENCODER_2].get();
-    auto token_ids = t5_tokenizer_->encode(text, t5_seq_len_);
-
-    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    std::vector<int64_t> shape = {1, static_cast<int64_t>(t5_seq_len_)};
-    std::vector<const char*> in_names = {"input_ids"};
-    std::vector<const char*> out_names = {"last_hidden_state"};
-
-    // T5 model may expect int32 or int64 input_ids depending on the export.
-    std::vector<int32_t> tok_buf;
-    std::vector<Ort::Value> inputs;
-    inputs.push_back(make_token_tensor(mem, token_ids, tok_buf, shape, model));
-
-    auto outputs = model->run(inputs, in_names, out_names);
-
-    // Output: [1, t5_seq_len, 4096]
-    auto info = outputs[0].GetTensorTypeAndShapeInfo();
-    size_t count = 1;
-    for (auto d : info.GetShape()) count *= static_cast<size_t>(d > 0 ? d : 1);
-
-    return tensor_to_float32(outputs[0], count);
+    if (!t5_tokenizer_) throw std::runtime_error("Missing FLUX T5 tokenizer");
+    return run_t5_encoder(*components_.at(ComponentType::TEXT_ENCODER_2), *t5_tokenizer_, text, t5_seq_len_);
 }
 
 TextEncoderOutput FluxTextEncoder::encode(
     const std::string& prompt,
     const std::string& neg) {
 
-    const int clip_seq = 77;
-    int dim = (clip_dim_ > 0) ? clip_dim_ : 768;
-
     auto clip_pos = run_clip(prompt);
-    dim = static_cast<int>(clip_pos.pooled.size());
+    int dim = static_cast<int>(clip_pos.pooled.size());
 
-    // T5 embeddings: [t5_seq_len, 4096] if available, else zeros matching
-    // the CLIP hidden state shape so the denoiser can still build a tensor.
     std::vector<float> t5_pos = run_t5(prompt);
-    const bool has_t5 = !t5_pos.empty();
     const int t5_dim = 4096;
 
     TextEncoderOutput result;
 
     if (is_schnell_) {
         // No CFG — single batch.
-        // encoder_hidden_states: T5 [1, t5_seq_len, 4096] or CLIP [1, 77, 768]
-        if (has_t5) {
-            result.embeddings = t5_pos;   // [t5_seq_len * 4096]
-            std::cout << "  FLUX prompt_embeds (T5, schnell): [1, " << t5_seq_len_
-                      << ", " << t5_dim << "]" << std::endl;
-        } else {
-            result.embeddings = clip_pos.hidden;
-            std::cout << "  FLUX prompt_embeds (CLIP fallback, schnell): [1, "
-                      << clip_seq << ", " << dim << "]" << std::endl;
-        }
+        result.embeddings = std::move(t5_pos);
+        std::cout << "  FLUX prompt_embeds (T5, schnell): [1, " << t5_seq_len_
+                  << ", " << t5_dim << "]" << std::endl;
         result.pooled_embeddings = clip_pos.pooled;  // CLIP pooled always
     } else {
         // CFG — batch=2 [uncond, cond].
         auto clip_neg = run_clip(neg.empty() ? "" : neg);
         std::vector<float> t5_neg = run_t5(neg.empty() ? "" : neg);
 
-        if (has_t5) {
-            result.embeddings.resize(2 * static_cast<size_t>(t5_seq_len_) * t5_dim);
-            std::copy(t5_neg.begin(), t5_neg.end(), result.embeddings.begin());
-            std::copy(t5_pos.begin(), t5_pos.end(),
-                      result.embeddings.begin() + t5_seq_len_ * t5_dim);
-            std::cout << "  FLUX prompt_embeds (T5): [2, " << t5_seq_len_
-                      << ", " << t5_dim << "]" << std::endl;
-        } else {
-            result.embeddings.resize(2 * clip_seq * dim);
-            std::copy(clip_neg.hidden.begin(), clip_neg.hidden.end(),
-                      result.embeddings.begin());
-            std::copy(clip_pos.hidden.begin(), clip_pos.hidden.end(),
-                      result.embeddings.begin() + clip_seq * dim);
-            std::cout << "  FLUX prompt_embeds (CLIP fallback): [2, "
-                      << clip_seq << ", " << dim << "]" << std::endl;
-        }
+        result.embeddings = std::move(t5_neg);
+        result.embeddings.insert(result.embeddings.end(), t5_pos.begin(), t5_pos.end());
 
         result.pooled_embeddings.resize(2 * static_cast<size_t>(dim));
         std::copy(clip_neg.pooled.begin(), clip_neg.pooled.end(),

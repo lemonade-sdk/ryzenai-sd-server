@@ -34,7 +34,7 @@ std::string to_lower_str(const std::string& s) {
 // ============================================================================
 // FLUX.1-schnell
 //   - CLIP-L text encoder (text_encoder/)
-//   - T5 text encoder (text_encoder_3_gptq_v2/) — GPTQ binary, not loaded
+//   - T5 text encoder (text_encoder_3_int4/ or text_encoder_2/)
 //   - Transformer (transformer/dynamic/dd/replaced.onnx)
 //   - VAE decoder (vae_decoder/dynamic/dd/replaced.onnx)
 //   - FlowMatch Euler, 4 steps, no CFG (guidance_embeds=false)
@@ -59,8 +59,8 @@ static VariantDescriptor make_flux1_schnell_descriptor() {
         {"text_encoder", ComponentType::TEXT_ENCODER, true,
          {"text_encoder/model.onnx",
           "text_encoder/text_encoder.onnx"}, false},
-        {"text_encoder_2", ComponentType::TEXT_ENCODER_2, false,
-         {"text_encoder_2/model.onnx"}, false},
+        {"text_encoder_2", ComponentType::TEXT_ENCODER_2, true,
+         {"text_encoder_3_int4/model.onnx", "text_encoder_2/model.onnx"}, false},
         {"transformer", ComponentType::TRANSFORMER, true,
          {"transformer/dynamic/dd/replaced.onnx",
           "transformer/dd/replaced.onnx"}, false},
@@ -91,8 +91,6 @@ static VariantDescriptor make_flux1_schnell_descriptor() {
     d.create_encoder = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
                            CLIPTokenizer& tok, CLIPTokenizer&, const SDConfig& cfg)
         -> std::unique_ptr<ITextEncoder> {
-        // Derive model root from the text_encoder_2 or text_encoder path
-        std::unique_ptr<T5Tokenizer> t5_tok;
         // FLUX transformer RoPE (RopeCachePack) requires the text sequence length
         // to be divisible by 8; the reference schnell pipeline uses 256. The global
         // default (83, SD3-oriented) is not valid here, so snap to 256 unless the
@@ -100,23 +98,10 @@ static VariantDescriptor make_flux1_schnell_descriptor() {
         int t5_seq_len = (cfg.t5_sequence_len > 0 && cfg.t5_sequence_len % 8 == 0)
                              ? cfg.t5_sequence_len : 256;
         auto it = cfg.component_paths.find("text_encoder_2");
-        if (it != cfg.component_paths.end()) {
-            namespace fs = std::filesystem;
-            // text_encoder_2/model.onnx -> parent->parent = model root
-            fs::path spiece = fs::path(it->second).parent_path().parent_path()
-                              / "tokenizer_2" / "spiece.model";
-            if (fs::exists(spiece)) {
-                try {
-                    t5_tok = std::make_unique<T5Tokenizer>(spiece.string());
-                    std::cout << "[FLUX] T5 tokenizer loaded from: " << spiece << std::endl;
-                } catch (const std::exception& e) {
-                    std::cerr << "[FLUX] Warning: failed to load T5 tokenizer: "
-                              << e.what() << std::endl;
-                }
-            } else {
-                std::cout << "[FLUX] tokenizer_2/spiece.model not found, T5 disabled" << std::endl;
-            }
-        }
+        if (it == cfg.component_paths.end() || !components.count(ComponentType::TEXT_ENCODER_2))
+            throw std::runtime_error("FLUX.1 Schnell requires T5 ONNX; refusing CLIP-only fallback");
+        auto spiece = fs::path(it->second).parent_path().parent_path() / "tokenizer_2" / "spiece.model";
+        auto t5_tok = std::make_unique<T5Tokenizer>(spiece.string());
         return std::make_unique<FluxTextEncoder>(
             components, tok, /*is_schnell=*/true, std::move(t5_tok), t5_seq_len);
     };

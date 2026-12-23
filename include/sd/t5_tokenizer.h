@@ -11,12 +11,12 @@ namespace sentencepiece { class SentencePieceProcessor; }
 
 namespace sd_npu {
 
-// Wraps the SentencePiece model used by the T5-XXL text encoder in FLUX.
+// Wraps the SentencePiece model used by T5-XXL in FLUX and SD3.
 // Encodes a string into token IDs padded/truncated to max_length.
 // The T5 tokenizer appends EOS (id=1) at the end of each sequence.
 class T5Tokenizer {
 public:
-    // Load from the spiece.model file inside the tokenizer_2/ directory.
+    // Load from tokenizer_2/spiece.model (FLUX) or tokenizer_3/spiece.model (SD3).
     // Throws std::runtime_error if the model cannot be loaded.
     explicit T5Tokenizer(const std::string& spiece_model_path);
     ~T5Tokenizer();
@@ -32,5 +32,9 @@ public:
 private:
     std::unique_ptr<sentencepiece::SentencePieceProcessor> sp_;
 };
+
+class OnnxModel;
+std::vector<float> run_t5_encoder(OnnxModel& model, const T5Tokenizer& tokenizer,
+                                  const std::string& text, int length);
 
 } // namespace sd_npu

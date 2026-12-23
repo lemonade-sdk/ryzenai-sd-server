@@ -38,6 +38,12 @@ Key Features:
 The variant is **auto-detected** from the model directory structure. SD3 Medium
 additionally supports **ControlNet** (Canny, Pose, Tile, Depth).
 
+On Windows, the FLUX.1 Schnell NPU transformer shares constant buffers when
+the estimated graphics memory budget is below 25 GiB. The estimate uses
+physical RAM and `SystemPartitionCommitLimitPercentage` (50% by default).
+Look for `fusion_opt_enable_shared_const_buffers=1` in the model load log.
+This does not change Windows settings or other model sessions.
+
 ## Building from Source
 
 ### Prerequisites
@@ -48,7 +54,7 @@ Windows Requirements:
 - Visual Studio 2022
 - CMake 3.20 or higher
 - ONNX Runtime library (`onnxruntime.lib` / `onnxruntime.dll`)
-  - Typically from Ryzen AI SDK at `C:\Program Files\RyzenAI\1.8.0\onnxruntime\lib`
+  - Typically from Ryzen AI SDK at `C:\Program Files\RyzenAI\1.9.0\onnxruntime\lib`
   - ONNX Runtime headers are already vendored in the repo — no SDK needed for compilation
 
 Hardware Requirements:
@@ -141,7 +147,7 @@ custom ops, DynamicDispatch runtime):
 
 ```cmd
 cmake .. -G "Visual Studio 17 2022" -A x64 ^
-  -DRUNTIME_DLLS_DIR="C:\Program Files\RyzenAI\1.8.0\deployment"
+  -DRUNTIME_DLLS_DIR="C:\Program Files\RyzenAI\1.9.0\deployment"
 cmake --build . --config Release
 ```
 
@@ -149,7 +155,7 @@ To deploy a full directory tree (preserving subdirectory structure):
 
 ```cmd
 cmake .. -G "Visual Studio 17 2022" -A x64 ^
-  -DLIB_DIRECTORY="C:\Program Files\RyzenAI\1.8.0\GenAI-SD\lib"
+  -DLIB_DIRECTORY="C:\Program Files\RyzenAI\1.9.0\GenAI-SD\lib"
 cmake --build . --config Release
 ```
 
@@ -307,6 +313,11 @@ Returns server status.
 All endpoints return responses in OpenAI Images API format.
 
 ## Testing
+
+For a serial Windows text-to-image regression against pinned public checkpoints,
+see [NPU regression](tools/npu_regression.md). It checks HTTP images, per-request
+XRT activity and, for INT4 T5, DirectML placement and repeatability. This tests
+the native server directly; it does not register models in a client.
 
 ```bash
 cd test

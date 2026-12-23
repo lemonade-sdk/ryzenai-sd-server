@@ -96,7 +96,8 @@ inline bool is_inpainting_controlnet(ControlNetType t) {
 enum class SchedulerType {
     PNDM,
     EULER_DISCRETE,
-    FLOW_MATCH_EULER
+    FLOW_MATCH_EULER,
+    EDM_DPM_SOLVER_PP
 };
 
 // ============================================================================

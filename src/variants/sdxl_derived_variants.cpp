@@ -68,7 +68,7 @@ static VariantDescriptor make_playground_v25_descriptor() {
     d.default_steps    = 20;
     d.default_guidance = 3.0f;
     d.latent_channels  = 4;
-    d.default_scheduler = SchedulerType::EULER_DISCRETE;
+    d.default_scheduler = SchedulerType::EDM_DPM_SOLVER_PP;
 
     d.has_common_dir = false;
     d.components = sdxl_components();
@@ -97,7 +97,10 @@ static VariantDescriptor make_playground_v25_descriptor() {
     };
     d.create_vae_decoder = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components)
         -> std::unique_ptr<IVaeDecoder> {
-        return std::make_unique<GenericVaeDecoder>(components, 0.13025f, 0.0f, 4, "Playground v2.5");
+        // Playground's vae_decoder/config.json uses channel-wise latent statistics.
+        return std::make_unique<GenericVaeDecoder>(components, .5f, 0.f, 4, "Playground v2.5",
+            std::vector<float>{-1.6574f, 1.886f, -1.383f, 2.5155f},
+            std::vector<float>{8.4927f, 5.9022f, 6.5498f, 5.2299f});
     };
 
     return d;

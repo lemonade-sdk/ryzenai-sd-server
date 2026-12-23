@@ -18,7 +18,8 @@ namespace sd_npu {
 //     scaled_latents = latents / scaling_factor + shift_factor
 //     image = (vae(scaled_latents) + 1) / 2, clamped to [0, 1]
 //
-// Variants only differ in their scaling_factor / shift_factor / channel count
+// Playground also applies a per-channel standard deviation and mean.
+// Other variants only differ in their scaling_factor / shift_factor / channel count
 // and the human-readable label used in log output — everything else
 // (fp16/fp32 input dispatch, timing, output decode) is identical, so a single
 // implementation is shared instead of one copy per variant.
@@ -31,7 +32,9 @@ public:
         float scaling_factor,
         float shift_factor,
         int channels,
-        std::string label);
+        std::string label,
+        std::vector<float> means = {},
+        std::vector<float> stddevs = {});
 
     std::vector<uint8_t> decode(
         const std::vector<float>& latents,
@@ -54,6 +57,7 @@ private:
     float shift_factor_;
     int channels_;
     std::string label_;
+    std::vector<float> means_, stddevs_;
 };
 
 } // namespace sd_npu

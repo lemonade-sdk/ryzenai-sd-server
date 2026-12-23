@@ -8,6 +8,16 @@
 
 namespace sd_npu {
 
+static std::unique_ptr<ITextEncoder> make_sd3_encoder(
+    std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
+    CLIPTokenizer& tok, CLIPTokenizer& tok2, const SDConfig& cfg) {
+    if (!components.count(ComponentType::TEXT_ENCODER_3))
+        throw std::runtime_error("SD3/SD3.5 requires T5 ONNX; refusing zero conditioning");
+    auto root = std::filesystem::path(cfg.component_paths.at("text_encoder")).parent_path().parent_path();
+    auto tokenizer = std::make_unique<T5Tokenizer>((root / "tokenizer_3" / "spiece.model").string());
+    return std::make_unique<SD3TextEncoder>(components, tok, tok2, std::move(tokenizer));
+}
+
 static VariantDescriptor make_sd3_descriptor() {
     VariantDescriptor d;
     d.name = "sd3";
@@ -33,8 +43,9 @@ static VariantDescriptor make_sd3_descriptor() {
          {"text_encoder_2/text_encoder_2.onnx",
           "text_encoder_2/text_encoder_2_fp16.onnx",
           "text_encoder_2/model.onnx"}, true},
-        {"text_encoder_3", ComponentType::TEXT_ENCODER_3, false,
-         {"text_encoder_3/text_encoder_3.onnx",
+        {"text_encoder_3", ComponentType::TEXT_ENCODER_3, true,
+         {"text_encoder_3_int4/model.onnx",
+          "text_encoder_3/text_encoder_3.onnx",
           "text_encoder_3/text_encoder_3_fp16.onnx",
           "text_encoder_3/dd/replaced.onnx",
           "text_encoder_3/model.onnx"}, true},
@@ -70,11 +81,7 @@ static VariantDescriptor make_sd3_descriptor() {
         return 0;
     };
 
-    d.create_encoder = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
-                           CLIPTokenizer& tok, CLIPTokenizer& tok2, const SDConfig&)
-        -> std::unique_ptr<ITextEncoder> {
-        return std::make_unique<SD3TextEncoder>(components, tok, tok2);
-    };
+    d.create_encoder = make_sd3_encoder;
     d.create_denoiser = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
                            ControlNetRunner* cn, const SDConfig&)
         -> std::unique_ptr<IDenoiser> {
@@ -90,47 +97,12 @@ static VariantDescriptor make_sd3_descriptor() {
 }
 
 static VariantDescriptor make_sd35_descriptor() {
-    VariantDescriptor d;
+    // SD3.5 Medium shares the SD3 component layout and T5 path priority.
+    auto d = make_sd3_descriptor();
     d.name = "sd35";
     d.aliases = {"sd3.5"};
     d.variant = ModelVariant::SD35;
-
-    d.default_width  = 1024;
-    d.default_height = 1024;
-    d.default_steps  = 28;
     d.default_guidance = 4.5f;
-    d.latent_channels = 16;
-    d.default_scheduler = SchedulerType::FLOW_MATCH_EULER;
-
-    d.has_common_dir = true;
-    d.sub_model_dir = "normal";
-
-    d.components = {
-        {"text_encoder", ComponentType::TEXT_ENCODER, true,
-         {"text_encoder/text_encoder.onnx",
-          "text_encoder/text_encoder_fp16.onnx",
-          "text_encoder/model.onnx"}, true},
-        {"text_encoder_2", ComponentType::TEXT_ENCODER_2, true,
-         {"text_encoder_2/text_encoder_2.onnx",
-          "text_encoder_2/text_encoder_2_fp16.onnx",
-          "text_encoder_2/model.onnx"}, true},
-        {"text_encoder_3", ComponentType::TEXT_ENCODER_3, false,
-         {"text_encoder_3/text_encoder_3.onnx",
-          "text_encoder_3/text_encoder_3_fp16.onnx",
-          "text_encoder_3/dd/replaced.onnx",
-          "text_encoder_3/model.onnx"}, true},
-        {"transformer", ComponentType::TRANSFORMER, true,
-         {"transformer/dd/replaced.onnx",
-          "transformer/dynamic/dd/replaced.onnx"}, false},
-        {"vae_decoder", ComponentType::VAE_DECODER, true,
-         {"vae_decoder/dd/replaced.onnx",
-          "vae_decoder/dynamic/dd/replaced.onnx"}, true},
-        {"vae_encoder", ComponentType::VAE_ENCODER, false,
-         {"vae_encoder/dd/replaced.onnx",
-          "vae_encoder/dynamic/dd/replaced.onnx",
-          "vae_encoder/model.onnx",
-          "vae_encoder/vae_encoder.onnx"}, true},
-    };
 
     // SD3.5: has transformer dir, "3.5" or "3_5" in path
     d.detect = [](const std::filesystem::path& base) -> int {
@@ -152,17 +124,6 @@ static VariantDescriptor make_sd35_descriptor() {
         return 0;
     };
 
-    d.create_encoder = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
-                           CLIPTokenizer& tok, CLIPTokenizer& tok2, const SDConfig&)
-        -> std::unique_ptr<ITextEncoder> {
-        return std::make_unique<SD3TextEncoder>(components, tok, tok2);
-    };
-    d.create_denoiser = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components,
-                           ControlNetRunner* cn, const SDConfig&)
-        -> std::unique_ptr<IDenoiser> {
-        return std::make_unique<GenericDenoiser>(
-            components, DenoiserSpec{ComponentType::TRANSFORMER, 160, 4096, 2048, 16}, cn);
-    };
     d.create_vae_decoder = [](std::map<ComponentType, std::unique_ptr<OnnxModel>>& components)
         -> std::unique_ptr<IVaeDecoder> {
         return std::make_unique<GenericVaeDecoder>(components, 1.5305f, 0.0609f, 16, "SD3.5");

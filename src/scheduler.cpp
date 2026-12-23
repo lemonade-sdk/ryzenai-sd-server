@@ -10,13 +10,61 @@
 
 namespace sd_npu {
 
+// Playground v2.5 scheduler_config.json: Karras sigmas, rho=7, sigma_data=0.5.
+void EdmDpmSolverScheduler::set_timesteps(int steps) {
+    if (steps <= 0) throw std::invalid_argument("EDM requires at least one step");
+    previous_x0_.clear();
+    num_inference_steps_ = steps;
+    sigmas_.assign(steps + 1, 0.f);
+    timesteps_.resize(steps);
+    const double hi = std::pow(80., 1. / 7.), lo = std::pow(.002, 1. / 7.);
+    for (int i = 0; i < steps; ++i) {
+        sigmas_[i] = static_cast<float>(std::pow(hi + (lo - hi) * i / std::max(1, steps - 1), 7.));
+        timesteps_[i] = .25f * std::log(sigmas_[i]);
+    }
+    std::cout << "  EDM DPM++ 2M midpoint steps=" << steps << " sigma_data=0.5 sigmas="
+              << sigmas_.front() << "..." << sigmas_[steps - 1] << " -> 0" << std::endl;
+}
+
+void EdmDpmSolverScheduler::scale_initial_latents(std::vector<float>& latents) const {
+    const float scale = std::hypot(sigmas_.at(0), 1.f);
+    for (float& x : latents) x *= scale;
+}
+
+void EdmDpmSolverScheduler::scale_model_input(std::vector<float>& latents, int step) const {
+    const float scale = 1.f / std::hypot(sigmas_.at(step), .5f);
+    for (float& x : latents) x *= scale;
+}
+
+void EdmDpmSolverScheduler::step(const std::vector<float>& pred, int i, std::vector<float>& x) {
+    if (i < 0 || i >= num_inference_steps_ || pred.size() != x.size() ||
+        (!previous_x0_.empty() && previous_x0_.size() != x.size()))
+        throw std::invalid_argument("Invalid EDM step or tensor size");
+    const float sigma = sigmas_[i], next = sigmas_[i + 1];
+    const float skip = .25f / (sigma * sigma + .25f);
+    const float out = sigma * .5f / std::hypot(sigma, .5f);
+    // First-order at the first step and at sigma=0; otherwise use the
+    // previous denoised sample in log-sigma time, not the raw epsilon.
+    const float correction = (i > 0 && next > 0 && !previous_x0_.empty())
+        ? .5f * std::log(sigma / next) / std::log(sigmas_[i - 1] / sigma) : 0.f;
+    previous_x0_.resize(x.size());
+    for (size_t j = 0; j < x.size(); ++j) {
+        const float x0 = skip * x[j] + out * pred[j];
+        const float midpoint = x0 + correction * (x0 - previous_x0_[j]);
+        x[j] = (next / sigma) * x[j] + (1.f - next / sigma) * midpoint;
+        previous_x0_[j] = x0;
+    }
+}
+
 // ============================================================================
 // FlowMatchEulerDiscreteScheduler (SD3 / SD3.5)
 // Reference: diffusers/schedulers/scheduling_flow_match_euler_discrete.py
 // ============================================================================
 
-FlowMatchEulerScheduler::FlowMatchEulerScheduler(float shift, int num_train_timesteps)
-    : shift_(shift), num_train_timesteps_(num_train_timesteps) {}
+FlowMatchEulerScheduler::FlowMatchEulerScheduler(float shift, int num_train_timesteps,
+                                               bool use_training_endpoints)
+    : shift_(shift), num_train_timesteps_(num_train_timesteps),
+      use_training_endpoints_(use_training_endpoints) {}
 
 void FlowMatchEulerScheduler::set_timesteps(int num_inference_steps) {
     if (num_inference_steps <= 0) {
@@ -27,16 +75,14 @@ void FlowMatchEulerScheduler::set_timesteps(int num_inference_steps) {
     num_inference_steps_ = num_inference_steps;
     int N = num_inference_steps;
 
-    // Linearly spaced sigmas from 1.0 to 0.0 (N+1 values)
-    std::vector<float> base_sigmas(N + 1);
-    for (int i = 0; i <= N; i++) {
-        base_sigmas[i] = 1.0f - (float)i / (float)N;
-    }
-
-    // Apply time shift: sigma_shifted = shift * sigma / (1 + (shift - 1) * sigma)
-    sigmas_.resize(N + 1);
-    for (int i = 0; i <= N; i++) {
-        float s = base_sigmas[i];
+    // FLUX supplies explicit sigmas linspace(1, 1/N, N). SD3 instead uses
+    // diffusers' default linspace down to the shifted training minimum.
+    const float minimum = shift_ / (num_train_timesteps_ + shift_ - 1.f);
+    sigmas_.assign(N + 1, 0.f);
+    for (int i = 0; i < N; i++) {
+        float s = use_training_endpoints_
+            ? 1.f - (1.f - minimum) * i / std::max(1, N - 1)
+            : 1.f - float(i) / N;
         sigmas_[i] = shift_ * s / (1.0f + (shift_ - 1.0f) * s);
     }
 
@@ -46,7 +92,8 @@ void FlowMatchEulerScheduler::set_timesteps(int num_inference_steps) {
         timesteps_[i] = sigmas_[i] * (float)num_train_timesteps_;
     }
 
-    std::cout << "  FlowMatch schedule (shift=" << shift_ << ", steps=" << N << ")" << std::endl;
+    std::cout << "  FlowMatch schedule (shift=" << shift_ << ", steps=" << N
+              << ", sigma=" << sigmas_.front() << "..." << sigmas_[N-1] << " -> 0)" << std::endl;
 }
 
 void FlowMatchEulerScheduler::scale_initial_latents(std::vector<float>& latents) const {
@@ -353,6 +400,8 @@ void PNDMScheduler::step(
 
 std::unique_ptr<Scheduler> create_scheduler(SchedulerType type, const std::string& timestep_spacing) {
     switch (type) {
+        case SchedulerType::EDM_DPM_SOLVER_PP:
+            return std::make_unique<EdmDpmSolverScheduler>();
         case SchedulerType::FLOW_MATCH_EULER:
             return std::make_unique<FlowMatchEulerScheduler>();
         case SchedulerType::EULER_DISCRETE:
